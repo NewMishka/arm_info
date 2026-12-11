@@ -5,6 +5,15 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 TMP=$(mktemp -d)
 trap 'rm -rf -- "$TMP"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
+# Frozen fixtures describe GNU fold, used by the target RED OS environments.
+# Ubuntu 26.04 defaults to uutils; its coinstalled GNU tool is named gnufold.
+# Scope the selection to this test, leaving the host and production PATH alone.
+if command -v gnufold >/dev/null 2>&1; then
+    mkdir "$TMP/gnu-bin"
+    ln -s "$(command -v gnufold)" "$TMP/gnu-bin/fold"
+    export PATH="$TMP/gnu-bin:$PATH"
+fi
+fold --version | grep -q 'GNU coreutils' || fail 'render fixtures require GNU fold (coreutils or gnu-coreutils)'
 awk '/^have\(\)/{copy=1} /^check_software\(\)/{copy=0} copy' "$ROOT/arm_info.sh" >"$TMP/functions.sh"
 # shellcheck disable=SC1091
 source "$TMP/functions.sh"

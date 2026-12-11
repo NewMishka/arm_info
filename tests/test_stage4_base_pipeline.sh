@@ -96,11 +96,24 @@ NET_ERROR_WARN_PPM=100
 NET_ERROR_CRIT_PPM=1000
 NET_DROP_WARN_PPM=100
 NET_DROP_CRIT_PPM=1000
-NET_IFACE_PPM_ROWS=('eth0|1500' 'eth1|500')
+NET_IFACE_PPM_ROWS=('eth0|1500' 'eth1|500' 'virt|uplink|1700')
 evaluate_base_network_status
 [[ $NET_STATUS == 'Требует внимания' ]] || fail "network status: $NET_STATUS"
-[[ ${#NET_BAD_IFACES[@]} -eq 1 && ${NET_BAD_IFACES[0]} == 'eth0:1500ppm' ]] || \
+[[ ${#NET_BAD_IFACES[@]} -eq 2 && ${NET_BAD_IFACES[0]} == 'eth0:1500ppm' && ${NET_BAD_IFACES[1]} == 'virt|uplink:1700ppm' ]] || \
     fail 'network bad-interface classification changed'
+
+# Execute the production network recommendation block with normalized facts.
+# This also guards against losing the interface name after classification.
+REC_ACTIONS=()
+add_rec() { REC_ACTIONS+=("$4"); }
+NET_SCORED_LOSS_PPM=20
+NET_RX_DROP_PPM_RAW=30
+awk '/^if \(\(NET_ERROR_PPM>=NET_ERROR_WARN_PPM \|\|/{copy=1} copy {print} copy && /^fi$/{exit}' \
+    "$ROOT/arm_info.sh" > "$TMP/network-recommendation.sh"
+# shellcheck disable=SC1091
+source "$TMP/network-recommendation.sh"
+[[ ${#REC_ACTIONS[@]} -eq 1 && ${REC_ACTIONS[0]} == *'virt|uplink:1700ppm'* ]] || \
+    fail 'network recommendation lost the interface name'
 
 # Disk recommendations are reconstructed from normalized collector rows and retain
 # the previous per-disk order and thresholds.

@@ -3195,9 +3195,53 @@ run_smart() {
     _arm_run_limited 8 smartctl "$@"
 }
 
-service_error_count() { local service=$1 count=0; ((JOURNAL_AVAILABLE==1)) || { echo 0; return; }; count=$(journalctl -u "$service" -b -p warning..alert -o cat -q --no-pager 2>/dev/null | sed '/^[[:space:]]*$/d' | sort -u | wc -l); [[ $count =~ ^[0-9]+$ ]] || count=0; echo "$count"; }
-sssd_failure_cause() { local logs time_sync=$1; ((JOURNAL_AVAILABLE==1)) || { echo 'Журнал сервиса недоступен'; return; }; logs=$(journalctl -u sssd -b -o cat -q --no-pager 2>/dev/null); if printf '%s\n' "$logs" | grep -Eqi 'sssd\.conf|configuration|permission denied|access denied|syntax'; then echo 'Конфигурация SSSD или права доступа к её файлам'; elif [[ $time_sync == Нет ]] || printf '%s\n' "$logs" | grep -Eqi 'clock skew|time.*sync|time.*skew'; then echo 'Синхронизация времени/NTP, влияющая на Kerberos'; elif printf '%s\n' "$logs" | grep -Eqi 'cannot resolve|dns|server.*offline|backend.*offline|ldap.*(connect|timeout|unreachable)|cannot contact.*kdc'; then echo 'Сеть, DNS или недоступность AD/LDAP/KDC'; else echo 'Причина по доступному журналу не определена'; fi; }
-cups_failure_cause() { local logs; ((JOURNAL_AVAILABLE==1)) || { echo 'Журнал сервиса недоступен'; return; }; logs=$(journalctl -u cups -b -o cat -q --no-pager 2>/dev/null); if printf '%s\n' "$logs" | grep -Eqi 'cupsd\.conf|configuration|permission denied|syntax'; then echo 'Конфигурация CUPS или права доступа'; elif printf '%s\n' "$logs" | grep -Eqi 'address already in use|listen.*socket|bind.*failed'; then echo 'Конфликт порта или сокета CUPS'; elif printf '%s\n' "$logs" | grep -Eqi 'connection refused|network is unreachable|timed out|unable to connect'; then echo 'Сеть или недоступность сервера/принтера'; else echo 'Причина по доступному журналу не определена'; fi; }
+collect_service_journal() {
+    local service=$1 logs diagnostics messages count
+    SERVICE_JOURNAL_STATUS=unavailable
+    SERVICE_ERROR_COUNT=''
+    SERVICE_CAUSE='Журнал сервиса недоступен'
+    command -v journalctl >/dev/null 2>&1 || return 0
+
+    # journalctl -o cat implies quiet mode and hides permission warnings.
+    # FD 3 sends stdout to logs while the inner substitution captures stderr.
+    logs=$(
+        {
+            diagnostics=$(_arm_run_limited 3 env LC_ALL=C SYSTEMD_LOG_TARGET=console SYSTEMD_LOG_LEVEL=notice \
+                journalctl --system -u "$service" -b \
+                -p 0..4 -n 200 -o short-unix --no-pager 2>&1 1>&3 3>&-) && [[ -z $diagnostics ]]
+        } 3>&1
+    ) || return 0
+    # Remove journal headers and per-entry metadata before deduplication.
+    messages=$(awk '
+        /^-- (Journal (begins|ends)|Logs (begin|end)|No entries|Reboot)/ { next }
+        /^[[:space:]]*[0-9]+\.[0-9]+/ {
+            separator = index($0, ": ")
+            if (separator) $0 = substr($0, separator + 2)
+        }
+        NF && !seen[$0]++ { print }
+    ' <<< "$logs") || return 0
+    count=$(awk 'NF { count++ } END { print count+0 }' <<< "$messages") || return 0
+    SERVICE_ERROR_COUNT=$count
+    SERVICE_JOURNAL_STATUS=sampled
+    SERVICE_CAUSE='Причина по доступному журналу не определена'
+
+    if [[ $service == sssd.service ]]; then
+        if grep -Eqi 'sssd\.conf|configuration|permission denied|access denied|syntax' <<< "$messages"; then
+            SERVICE_CAUSE='Конфигурация SSSD или права доступа к её файлам'
+        elif grep -Eqi 'cannot resolve|dns|server.*offline|backend.*offline|ldap.*(connect|timeout|unreachable)|cannot contact.*kdc' <<< "$messages"; then
+            SERVICE_CAUSE='Сеть, DNS или недоступность AD/LDAP/KDC'
+        elif grep -Eqi 'clock skew|time.*sync|time.*skew' <<< "$messages"; then
+            SERVICE_CAUSE='Синхронизация времени/NTP, влияющая на Kerberos'
+        fi
+    elif grep -Eqi 'cupsd\.conf|configuration|permission denied|syntax' <<< "$messages"; then
+        SERVICE_CAUSE='Конфигурация CUPS или права доступа'
+    elif grep -Eqi 'address already in use|listen.*socket|bind.*failed' <<< "$messages"; then
+        SERVICE_CAUSE='Конфликт порта или сокета CUPS'
+    elif grep -Eqi 'connection refused|network is unreachable|timed out|unable to connect' <<< "$messages"; then
+        SERVICE_CAUSE='Сеть или недоступность сервера/принтера'
+    fi
+    return 0
+}
 
 read_cpu_temp_once() {
     local h name f raw t z type vals=()
@@ -3525,19 +3569,34 @@ for _bat in /sys/class/power_supply/BAT*; do
 done
 
 # Опциональные сервисы: не влияют на базовую аппаратную оценку, но дают контекст АРМ.
-SSSD_STATUS="Не установлен"; SSSD_DOMAINS="-"; SSSD_RESULT="-"; SSSD_ERROR_COUNT=0; SSSD_CAUSE="-"
+SSSD_STATUS="Не установлен"; SSSD_DOMAINS="-"; SSSD_RESULT="-"; SSSD_ERROR_COUNT=''; SSSD_CAUSE="-"; SSSD_JOURNAL_STATUS=not_checked
 if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files sssd.service --no-legend 2>/dev/null | grep -q '^sssd.service'; then
     SSSD_STATUS=$(systemctl is-active sssd 2>/dev/null || true); [ -z "$SSSD_STATUS" ] && SSSD_STATUS="неактивен"
-    SSSD_RESULT=$(systemctl show sssd -p Result --value 2>/dev/null); [ -z "$SSSD_RESULT" ] && SSSD_RESULT="не определён"; if [[ $SSSD_STATUS != active ]]; then SSSD_ERROR_COUNT=$(service_error_count sssd); SSSD_CAUSE=$(sssd_failure_cause "$TIME_SYNC"); fi
+    SSSD_RESULT=$(systemctl show sssd -p Result --value 2>/dev/null); [ -z "$SSSD_RESULT" ] && SSSD_RESULT="не определён"
+    if [[ $SSSD_STATUS != active ]]; then
+        collect_service_journal sssd.service
+        SSSD_ERROR_COUNT=$SERVICE_ERROR_COUNT; SSSD_CAUSE=$SERVICE_CAUSE; SSSD_JOURNAL_STATUS=$SERVICE_JOURNAL_STATUS
+    fi
     if command -v sssctl >/dev/null 2>&1; then SSSD_DOMAINS=$(sssctl domain-list 2>/dev/null | paste -sd ',' -); [ -z "$SSSD_DOMAINS" ] && SSSD_DOMAINS="-"; fi
 fi
 KRB_STATUS="Не установлен"
 if command -v klist >/dev/null 2>&1; then if klist -s 2>/dev/null; then KRB_STATUS="Есть билет (текущий контекст)"; else KRB_STATUS="Билета нет (текущий контекст)"; fi; fi
-CUPS_STATUS="Не установлен"; CUPS_QUEUES=0; CUPS_RESULT="-"; CUPS_ERROR_COUNT=0; CUPS_CAUSE="-"
+CUPS_STATUS="Не установлен"; CUPS_QUEUES=0; CUPS_RESULT="-"; CUPS_ERROR_COUNT=''; CUPS_CAUSE="-"; CUPS_JOURNAL_STATUS=not_checked
 if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files cups.service --no-legend 2>/dev/null | grep -q '^cups.service'; then
     CUPS_STATUS=$(systemctl is-active cups 2>/dev/null || true); [ -z "$CUPS_STATUS" ] && CUPS_STATUS="неактивен"
-    CUPS_RESULT=$(systemctl show cups -p Result --value 2>/dev/null); [ -z "$CUPS_RESULT" ] && CUPS_RESULT="не определён"; if [[ $CUPS_STATUS != active ]]; then CUPS_ERROR_COUNT=$(service_error_count cups); CUPS_CAUSE=$(cups_failure_cause); fi
-    if command -v lpstat >/dev/null 2>&1; then CUPS_QUEUES=$(lpstat -p 2>/dev/null | grep -c '^printer '); fi
+    CUPS_RESULT=$(systemctl show cups -p Result --value 2>/dev/null); [ -z "$CUPS_RESULT" ] && CUPS_RESULT="не определён"
+    if [[ $CUPS_STATUS != active ]]; then
+        collect_service_journal cups.service
+        CUPS_ERROR_COUNT=$SERVICE_ERROR_COUNT; CUPS_CAUSE=$SERVICE_CAUSE; CUPS_JOURNAL_STATUS=$SERVICE_JOURNAL_STATUS
+    fi
+    CUPS_QUEUES=''
+    if command -v lpstat >/dev/null 2>&1; then
+        if CUPS_PRINTERS=$(_arm_run_limited 3 env LC_ALL=C lpstat -p 2>&1); then
+            CUPS_QUEUES=$(awk '/^printer / { count++ } END { print count+0 }' <<< "$CUPS_PRINTERS")
+        elif [[ $CUPS_PRINTERS == 'lpstat: No destinations added.' ]]; then
+            CUPS_QUEUES=0
+        fi
+    fi
 fi
 
 # Совместимость дистрибутива.
@@ -3690,7 +3749,8 @@ evaluate_base_network_status() {
     local row IFACE IF_PPM
     NET_BAD_IFACES=()
     for row in "${NET_IFACE_PPM_ROWS[@]}"; do
-        IFS='|' read -r IFACE IF_PPM <<< "$row"
+        IFACE=${row%|*}
+        IF_PPM=${row##*|}
         [[ "$IF_PPM" =~ ^[0-9]+$ ]] || IF_PPM=0
         ((IF_PPM>=1000)) && NET_BAD_IFACES+=("$IFACE:${IF_PPM}ppm")
     done
@@ -3946,16 +4006,18 @@ if [[ $SSSD_STATUS != 'Не установлен' && $SSSD_STATUS != active ]]; 
         Сеть*) SSSD_ACTION='Проверить DNS, маршрут и доступность AD/LDAP/KDC, затем повторить проверку SSSD.' ;;
         Конфигурация*) SSSD_ACTION='Проверить права и синтаксис /etc/sssd/sssd.conf, затем журнал SSSD.' ;;
     esac
-    add_rec "ВНИМАНИЕ" "SSSD установлен, но состояние: $SSSD_STATUS" "Может не работать доменная аутентификация, разрешение пользователей и групп. Result: $SSSD_RESULT; уникальных ошибок: $SSSD_ERROR_COUNT; вероятная причина: $SSSD_CAUSE." "$SSSD_ACTION" "systemctl status sssd --no-pager; journalctl -u sssd -b -p warning..alert --no-pager"
+    add_rec "ВНИМАНИЕ" "SSSD установлен, но состояние: $SSSD_STATUS" "Может не работать доменная аутентификация, разрешение пользователей и групп. Result: $SSSD_RESULT; уникальных строк warning/error в выборке: ${SSSD_ERROR_COUNT:-Н/Д}; вероятная причина: $SSSD_CAUSE." "$SSSD_ACTION" "systemctl status sssd --no-pager; journalctl -u sssd -b -p 0..4 -n 200 --no-pager"
 fi
-if [[ $CUPS_STATUS != 'Не установлен' && $CUPS_STATUS != active ]] && ((CUPS_QUEUES>0)); then
+if [[ $CUPS_STATUS == failed ]] || { [[ $CUPS_STATUS != 'Не установлен' && $CUPS_STATUS != active ]] && ((CUPS_QUEUES>0)); }; then
+    CUPS_TITLE="CUPS не активен при наличии очередей печати"
+    if [[ $CUPS_STATUS == failed ]]; then CUPS_TITLE='Служба CUPS завершилась с ошибкой'; fi
     CUPS_ACTION='Проверить состояние CUPS и журнал; устранить первичную причину, затем восстановить сервис.'
     case "$CUPS_CAUSE" in
         Конфликт*) CUPS_ACTION='Проверить владельца порта/сокета CUPS и конфигурацию Listen, затем восстановить сервис.' ;;
         Сеть*) CUPS_ACTION='Проверить сетевую доступность сервера печати или принтера и состояние CUPS.' ;;
         Конфигурация*) CUPS_ACTION='Проверить права и синтаксис конфигурации CUPS, затем журнал сервиса.' ;;
     esac
-    add_rec "ВНИМАНИЕ" "CUPS не активен при наличии очередей печати" "Локальная печать через CUPS недоступна. Result: $CUPS_RESULT; уникальных ошибок: $CUPS_ERROR_COUNT; вероятная причина: $CUPS_CAUSE." "$CUPS_ACTION" "systemctl status cups --no-pager; journalctl -u cups -b -p warning..alert --no-pager"
+    add_rec "ВНИМАНИЕ" "$CUPS_TITLE" "Локальная печать через CUPS может быть недоступна. Result: $CUPS_RESULT; уникальных строк warning/error в выборке: ${CUPS_ERROR_COUNT:-Н/Д}; вероятная причина: $CUPS_CAUSE." "$CUPS_ACTION" "systemctl status cups --no-pager; journalctl -u cups -b -p 0..4 -n 200 --no-pager; lpstat -r"
 fi
 
 # -------------------- ЗАКЛЮЧЕНИЕ --------------------
@@ -4143,7 +4205,7 @@ section "ОПЦИОНАЛЬНЫЕ СЕРВИСЫ"
  echo "SSSD|$SSSD_STATUS"
  if ((PRIVACY_MODE==1)) && [ "$SSSD_DOMAINS" != "-" ]; then echo "Домены SSSD|скрыто"; else echo "Домены SSSD|$SSSD_DOMAINS"; fi
  echo "Kerberos|$KRB_STATUS"
- echo "CUPS|$CUPS_STATUS; очередей $CUPS_QUEUES"
+ echo "CUPS|$CUPS_STATUS; очередей ${CUPS_QUEUES:-Н/Д}"
 } | table
 
 section "НАКОПИТЕЛИ"
@@ -4223,9 +4285,9 @@ emit_base_json() {
     printf '  "stability": {"failed_units":%s,"hardware_errors":%s,"journal_errors":%s,"oom_detected":%s,"time_sync":"%s","unclean_boot_signs":%s,"ecc_ce":%s,"ecc_ue":%s,"penalty_failed_units":%s,"penalty_hardware":%s,"penalty_journal":%s,"penalty_oom":%s,"penalty_time":%s,"penalty_unclean_boot":%s,"penalty_ecc_ce":%s,"ecc_ue_score_cap":%s,"score":%s},\n' \
         "$FAILED_COUNT" "$HW_ERR_COUNT" "$JOURNAL_ERR_COUNT" "$([ "$OOM_DETECTED" -eq 1 ] && echo true || echo false)" "$(json_escape "$TIME_SYNC")" "$UNCLEAN_BOOT_SIGNS" "$ECC_CE" "$ECC_UE" \
         "$STAB_PENALTY_FAILED" "$STAB_PENALTY_HW" "$STAB_PENALTY_JOURNAL" "$STAB_PENALTY_OOM" "$STAB_PENALTY_TIME" "$STAB_PENALTY_UNCLEAN" "$STAB_PENALTY_ECC_CE" "$STAB_ECC_UE_CAP" "$STAB_SCORE"
-    printf '  "diagnostics": {"time_sync":"%s","unclean_boot_signs":%s,"raid":"%s","ecc":"%s","battery_health":"%s","sssd":"%s","sssd_result":"%s","sssd_error_count":%s,"sssd_likely_cause":"%s","kerberos":"%s","cups":"%s","cups_result":"%s","cups_error_count":%s,"cups_likely_cause":"%s","support_tier":"%s"},\n' \
+    printf '  "diagnostics": {"time_sync":"%s","unclean_boot_signs":%s,"raid":"%s","ecc":"%s","battery_health":"%s","sssd":"%s","sssd_result":"%s","sssd_error_count":%s,"sssd_journal_status":"%s","sssd_likely_cause":"%s","kerberos":"%s","cups":"%s","cups_result":"%s","cups_error_count":%s,"cups_journal_status":"%s","cups_likely_cause":"%s","support_tier":"%s"},\n' \
         "$(json_escape "$TIME_SYNC")" "$UNCLEAN_BOOT_SIGNS" "$(json_escape "$RAID_STATUS")" "$(json_escape "$ECC_STATUS")" "$(json_escape "$BATTERY_HEALTH")" \
-        "$(json_escape "$SSSD_STATUS")" "$(json_escape "$SSSD_RESULT")" "$SSSD_ERROR_COUNT" "$(json_escape "$SSSD_CAUSE")" "$(json_escape "$KRB_STATUS")" "$(json_escape "$CUPS_STATUS")" "$(json_escape "$CUPS_RESULT")" "$CUPS_ERROR_COUNT" "$(json_escape "$CUPS_CAUSE")" "$(json_escape "$SUPPORT_TIER")"
+        "$(json_escape "$SSSD_STATUS")" "$(json_escape "$SSSD_RESULT")" "${SSSD_ERROR_COUNT:-null}" "$SSSD_JOURNAL_STATUS" "$(json_escape "$SSSD_CAUSE")" "$(json_escape "$KRB_STATUS")" "$(json_escape "$CUPS_STATUS")" "$(json_escape "$CUPS_RESULT")" "${CUPS_ERROR_COUNT:-null}" "$CUPS_JOURNAL_STATUS" "$(json_escape "$CUPS_CAUSE")" "$(json_escape "$SUPPORT_TIER")"
     printf '  "summary": {"state":"%s","score":%s,"confidence":%s,"conclusion":"%s"},\n' \
         "$(json_escape "$STATE_DISPLAY")" "$TOTAL_SCORE" "$CONFIDENCE" "$(json_escape "$CONCLUSION")"
     printf '  "recommendations": ['
