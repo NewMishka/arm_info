@@ -31,7 +31,8 @@ if grep -Eq 'Kerberos 6/7/15|c6=|c7=|c15=' "$SCRIPT"; then
 fi
 
 TMP1=$(mktemp); TMP2=$(mktemp); DIFF=$(mktemp); MAIL_CFG=$(mktemp); MAIL_JSON=$(mktemp)
-trap 'rm -f "$TMP1" "$TMP2" "$DIFF" "$MAIL_CFG" "$MAIL_JSON"' EXIT
+MAIL_BIN=$(mktemp -d)
+trap 'rm -f "$TMP1" "$TMP2" "$DIFF" "$MAIL_CFG" "$MAIL_JSON"; rm -rf "$MAIL_BIN"' EXIT
 
 set +e
 bash "$SCRIPT" --profile domain --json -p >"$TMP1"
@@ -58,20 +59,38 @@ cat >"$MAIL_CFG" <<'CFG'
 ARM_INFO_MAIL_ENDPOINTS=imaps://mail.private.example:993
 ARM_INFO_MAIL_DOMAINS=private.example
 CFG
+# Provide no host account information to mail discovery in this config test.
+printf '%s\n' '#!/usr/bin/env bash' 'exit 2' > "$MAIL_BIN/getent"
+chmod +x "$MAIL_BIN/getent"
 set +e
-bash "$SCRIPT" --profile mail --config "$MAIL_CFG" --network-budget 1 --json --privacy >"$MAIL_JSON"
+PATH="$MAIL_BIN:$PATH" ARM_INFO_MAIL_ENDPOINTS='' ARM_INFO_MAIL_DOMAINS='' ARM_INFO_MAIL_PREFS='' \
+    bash "$SCRIPT" --profile mail --config "$MAIL_CFG" --network-budget 1 --json >"$MAIL_JSON"
+RC=$?
+set -e
+((RC>=0 && RC<=3)) || die "mail config exit code $RC"
+python3 - "$MAIL_JSON" <<'PY' || die "mail config exact endpoint/domain JSON"
+import json,sys
+d=json.load(open(sys.argv[1],encoding='utf-8'))
+checks={check['key']: check['value'] for check in d['checks']}
+assert checks['mail.endpoints'] == 'обнаружено: 1'
+assert checks['mail.endpoint.1'] == 'IMAP mail.private.example:993; TLS'
+assert checks['mail.domain.1'] == 'private.example'
+PY
+set +e
+PATH="$MAIL_BIN:$PATH" ARM_INFO_MAIL_ENDPOINTS='' ARM_INFO_MAIL_DOMAINS='' ARM_INFO_MAIL_PREFS='' \
+    bash "$SCRIPT" --profile mail --config "$MAIL_CFG" --network-budget 1 --json --privacy >"$MAIL_JSON"
 RC=$?
 set -e
 ((RC>=0 && RC<=3)) || die "mail config exit code $RC"
 python3 - "$MAIL_JSON" <<'PY' || die "mail config/privacy JSON"
-import json,re,sys
+import json,sys
 d=json.load(open(sys.argv[1],encoding='utf-8'))
 assert d['profile']=='mail'
 text=json.dumps(d,ensure_ascii=False)
-endpoints=next(check for check in d['checks'] if check['key']=='mail.endpoints')
-match=re.fullmatch(r'обнаружено: (\d+)', endpoints['value'])
-assert match and int(match.group(1)) >= 1
-assert 'mail-host-1' in text and 'mail-domain-1' in text
+checks={check['key']: check['value'] for check in d['checks']}
+assert checks['mail.endpoints'] == 'обнаружено: 1'
+assert checks['mail.endpoint.1'] == 'IMAP mail-host-1:993; TLS'
+assert checks['mail.domain.1'] == 'mail-domain-1'
 assert 'private.example' not in text
 PY
 
@@ -97,7 +116,7 @@ echo "OK: enterprise profiles, privacy JSON and compare tests passed"
 
 # Recommendations must be present in text output when diagnostics are incomplete/warn/crit.
 TXT=$(mktemp)
-trap 'rm -f "$TMP1" "$TMP2" "$DIFF" "$MAIL_CFG" "$MAIL_JSON" "$TXT"' EXIT
+trap 'rm -f "$TMP1" "$TMP2" "$DIFF" "$MAIL_CFG" "$MAIL_JSON" "$TXT"; rm -rf "$MAIL_BIN"' EXIT
 set +e
 bash "$SCRIPT" --profile domain --privacy >"$TXT"
 RC=$?

@@ -35,6 +35,11 @@ jobs:
         run: bash tests/test_mail_profile.sh
       - name: Base CLI tests
         run: bash tests/test_cli.sh
+      - name: Optional service diagnostics regression tests
+        run: |
+          bash -n tests/test_services.sh
+          shellcheck --severity=error tests/test_services.sh
+          bash tests/test_services.sh
       - name: Enterprise profile tests
         run: bash tests/test_enterprise.sh
       - name: Enterprise discovery regression tests
