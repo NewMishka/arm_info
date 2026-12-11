@@ -13,8 +13,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install ShellCheck
-        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Install ShellCheck and GNU rendering tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          if ! fold --version | grep -q 'GNU coreutils'; then
+            sudo apt-get install -y gnu-coreutils
+          fi
       - name: Syntax
         run: bash -n arm_info.sh install.sh tests/test_stage4_base_pipeline.sh tests/test_cli.sh tests/test_enterprise.sh tests/test_mail_profile.sh tests/test_recommendation_commands.sh tests/test_sections.sh tests/test_cifs_probe.sh packaging/build-rpm.sh
       - name: ShellCheck
